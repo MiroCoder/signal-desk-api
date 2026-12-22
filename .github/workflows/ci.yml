@@ -1,0 +1,64 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: signaldesk_user
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: signaldesk
+        ports: [5432:5432]
+        options: >-
+          --health-cmd "pg_isready -U signaldesk_user -d signaldesk"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SIGNALDESK_DB_PASSWORD: ci-only-password
+      SIGNALDESK_JWT_SECRET: ci-only-test-secret-not-for-production-123456789
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Create isolated test database
+        run: |
+          python - <<'PY'
+          import psycopg
+          with psycopg.connect("host=localhost user=signaldesk_user password=ci-only-password dbname=postgres", autocommit=True) as conn:
+              conn.execute("CREATE DATABASE signaldesk_test")
+          PY
+      - run: python -m alembic upgrade head
+      - run: python -m pytest -q
+      - name: Smoke test migrated API
+        run: |
+          python - <<'PY'
+          from fastapi.testclient import TestClient
+          from app.main import app
+          with TestClient(app) as client:
+              credentials = {"email": "smoke@example.com", "password": "SmokePassword123!"}
+              response = client.post("/register", json=credentials)
+              assert response.status_code == 201, response.text
+              response = client.post("/login", json=credentials)
+              assert response.status_code == 200, response.text
+              headers = {"Authorization": "Bearer " + response.json()["access_token"]}
+              response = client.post("/projects", json={"name":"Release smoke"}, headers=headers)
+              assert response.status_code == 201, response.text
+              project_id = response.json()["id"]
+              response = client.post("/tickets", json={"title":"Smoke ticket","description":"Migration verification","priority":3,"project_id":project_id}, headers=headers)
+              assert response.status_code == 201, response.text
+              ticket_id = response.json()["id"]
+              response = client.patch(f"/tickets/{ticket_id}/status", json={"status":"in_progress"}, headers=headers)
+              assert response.status_code == 200, response.text
+              assert response.json()["status"] == "in_progress"
+              response = client.get("/tickets", headers=headers)
+              assert response.status_code == 200 and len(response.json()) == 1, response.text
+          PY
